@@ -1,0 +1,11 @@
+# Install with:  pip install -r requirements.txt
+numpy
+opencv-python
+pillow
+matplotlib
+
+# Windows only: FLIR LeptonUVC SDK (.NET DLLs in x64/ and x86/) via pythonnet
+pythonnet>=3.0; sys_platform == "win32"
+comtypes; sys_platform == "win32"
+
+# Tkinter ships with Python on Windows. On Raspberry Pi / Debian: sudo apt install python3-tk

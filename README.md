@@ -21,6 +21,37 @@ To install OpenCV just run in your terminal:
 ```
 pip install opencv-python
 ```
+Or install all the libraries at once (inside the virtual environment):
+```
+pip install -r requirements.txt
+```
+Then start the app with `python IR_ToolWearapp.py`. If the camera is not connected yet, the app waits for it (red LED in the header) and connects as soon as it is plugged in.
+
+### Raspberry Pi / Linux
+The app also runs on Linux, including a Raspberry Pi 4 or 5 with the 64-bit Raspberry Pi OS. On Linux the FLIR Windows DLLs are not used: frames are read through the standard Linux video driver (V4L2) and camera commands (temperature range, model, serial number) go through the same driver, so no extra camera libraries are needed. Linux support is new and has so far been tested with simulated hardware only.
+
+The Pi does not need a monitor. To set it up headless:
+1. With **Raspberry Pi Imager**, write *Raspberry Pi OS (64-bit)* (the version with desktop) to the SD card. In the Imager settings set a hostname, user and password, enable **SSH**, and set up Wi-Fi if you are not using Ethernet.
+2. Connect over SSH (`ssh <user>@<hostname>.local`) and enable remote desktop: `sudo raspi-config` → *Interface Options* → *VNC* → enable. Under *Display Options* set a VNC resolution such as 1600x900, since without a monitor the default is very small.
+3. Install the app:
+```
+sudo apt install python3-tk python3-venv git v4l-utils
+git clone https://github.com/WillowierUser66/ToolwearIR.git
+cd ToolwearIR
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+4. Plug in the PureThermal and check that Linux sees it: `v4l2-ctl --list-devices` should list a *PureThermal* device. Your user must be in the `video` group (it is by default on Raspberry Pi OS; check with `groups`).
+5. Connect with a VNC viewer from your laptop and run `python IR_ToolWearapp.py` from a terminal on the Pi's desktop.
+
+To start the app automatically when the Pi's desktop starts, create `~/.config/autostart/toolwear.desktop` with:
+```
+[Desktop Entry]
+Type=Application
+Name=Tool Wear IR Monitor
+Exec=/home/<user>/ToolwearIR/.venv/bin/python /home/<user>/ToolwearIR/IR_ToolWearapp.py
+```
 ## References 
 [1]  
 [2]  

@@ -1,14 +1,16 @@
-import sys, os, time, platform, threading
+import sys, os, time, threading
 from collections import deque
 import cv2 as cv
 import numpy as np
 
-from comtypes import CoInitialize
 import tkinter as tk
 from tkinter import ttk, filedialog
 from PIL import Image, ImageTk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib.pyplot as plt
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # works from any folder
+from lepton_camera import open_camera, describe_camera, camera_thread_init
 
 SCALE_PERCENT   = 200
 FRAME_DELAY_MS  = int(1000/60)
@@ -48,76 +50,16 @@ TEMP_RANGES = {
 DEFAULT_TEMP_RANGE = "High (-10°C to 400°C)"
 
 # ----- Camera connection indicator -----
-# FLIR part numbers reported by the camera (oem.GetFlirPartNumber) -> model name.
-# 500-0771-01 verified against this project's camera. Unknown part numbers fall
-# back to the sensor family implied by the frame size, and the P/N is still shown.
-KNOWN_LEPTON_PARTS = {
-    "500-0771-01": "Lepton 3.5",
-}
-LEPTON_FAMILY_BY_RES = {(160, 120): "Lepton 3.x", (80, 60): "Lepton 1.x / 2.x"}
-CAMERA_POLL_S     = 1.0   # how often the background thread pings the camera
+# (Model names from part numbers live in lepton_camera.KNOWN_LEPTON_PARTS.)
+CAMERA_POLL_S    = 1.0   # how often the background thread pings the camera
 CAMERA_TIMEOUT_S  = 3.5   # no successful ping for this long -> "Not connected"
 VIDEO_TIMEOUT_S   = 2.0   # no frame for this long -> "No video"
 LED_COLORS = {"ok": "#22c55e", "warn": "#f59e0b", "off": "#ef4444"}
 
-CoInitialize()
-bits, _ = platform.architecture()
-sys.path.append(os.path.join("", "x64" if bits == "64bit" else "x86"))
+CAMERA_CONNECT_RETRY_MS = 3000  # while no camera is connected, look for one this often
+SENSOR_DEFAULT_RES = (160, 120)  # Lepton 3.x; sets the processing size
 
-import clr
-clr.AddReference("LeptonUVC")
-from Lepton import CCI
-
-found_device = next((d for d in CCI.GetDevices() if d.Name.startswith("PureThermal")), None)
-if not found_device:
-    print("Could not find Lepton device")
-    sys.exit(1)
-
-lep = found_device.Open()
-# Serialises camera control calls between the UI and the connection monitor thread.
-CAMERA_LOCK = threading.Lock()
-
-def read_camera_info(device, cam):
-    """Collect whatever identifying metadata the camera reports; missing fields are skipped."""
-    info = {"board": device.Name}
-    try:
-        raw = cam.oem.GetFlirPartNumber().value
-        part = bytes(b & 0xFF for b in raw).split(b"\x00")[0].decode("ascii", "replace").strip()
-        if part:
-            info["part"] = part
-    except Exception:
-        pass
-    try:
-        info["serial"] = int(cam.sys.GetFlirSerialNumber())
-    except Exception:
-        pass
-    try:
-        cam.rad.GetTLinearEnableState()  # only radiometric Leptons support TLinear
-        info["radiometric"] = True
-    except Exception:
-        pass
-    return info
-
-def describe_camera(info, resolution=None):
-    """-> (model, details) for the header, e.g. ("Lepton 3.5", "P/N … · S/N … · PureThermal …")."""
-    model = KNOWN_LEPTON_PARTS.get(info.get("part"))
-    if model is None:
-        model = LEPTON_FAMILY_BY_RES.get(resolution, "Lepton (model not reported)")
-        if info.get("radiometric"):
-            model += " (radiometric)"
-    details = []
-    if "part" in info:
-        details.append(f"P/N {info['part']}")
-    if "serial" in info:
-        details.append(f"S/N {info['serial']}")
-    details.append(info["board"])
-    return model, "  ·  ".join(details)
-
-camera_info = read_camera_info(found_device, lep)
-
-clr.AddReference("ManagedIR16Filters")
-from IR16Filters import IR16Capture, NewBytesFrameEvent
-
+# Camera frames arrive here from the camera backend's thread (see lepton_camera.py).
 incoming_frames = deque(maxlen=10)
 last_frame_time = 0.0  # wall-clock time the last camera frame arrived
 
@@ -126,14 +68,9 @@ def got_a_frame(frame, width, height):
     incoming_frames.append((height, width, frame))
     last_frame_time = time.time()
 
-capture = IR16Capture()
-capture.SetupGraphWithBytesCallback(NewBytesFrameEvent(got_a_frame))
-capture.RunGraph()
-time.sleep(3)
-
 def short_array_to_numpy(h, w, frame):
-    # Read the .NET UInt16[] directly through the buffer protocol; iterating it
-    # element by element (np.fromiter) costs ~100 ms per frame.
+    # Works for numpy arrays (Linux) and .NET UInt16[] (Windows). Read the buffer
+    # directly; iterating a .NET array element by element costs ~100 ms per frame.
     try:
         arr = np.frombuffer(memoryview(frame), dtype=np.uint16).copy()
     except (TypeError, ValueError, BufferError):
@@ -176,16 +113,16 @@ class ThermalVideoApp:
         self.ox = self.oy = 0.0
         self._last_draw = None  # (frame_bgr, contour, line temps) for repaints
 
-        if incoming_frames:
-            h, w, f = incoming_frames[-1]
-            preview = short_array_to_numpy(h, w, f)
-            self.sensor_res = (w, h)
-        else:
-            self.sensor_res = None
-            preview = np.zeros((240, 320), np.uint16)
+        # Processing size is fixed (Lepton 3.x 160x120 at SCALE_PERCENT); frames of any
+        # size are resized to it, so the app can start before the camera is connected.
+        self.camera = None
+        self.sensor_res = None     # (w, h) of the camera's frames, once seen
+        self.desired_gain = TEMP_RANGES[DEFAULT_TEMP_RANGE]
+        self._last_ping_ok = 0.0
+        self._cam_info_dirty = True
 
-        self.widthScaled  = int(preview.shape[1] * SCALE_PERCENT / 100)
-        self.heightScaled = int(preview.shape[0] * SCALE_PERCENT / 100)
+        self.widthScaled  = int(SENSOR_DEFAULT_RES[0] * SCALE_PERCENT / 100)
+        self.heightScaled = int(SENSOR_DEFAULT_RES[1] * SCALE_PERCENT / 100)
         self.dim = (self.widthScaled, self.heightScaled)
 
         self.user_mask = np.zeros((self.heightScaled, self.widthScaled), np.uint8)
@@ -198,44 +135,43 @@ class ThermalVideoApp:
         self._build_style()
         self._build_layout()
         self._use_dark_titlebar()
-        self.change_temp_range()
 
+        self._try_connect_camera()
         self._start_camera_monitor()
         self._refresh_camera_led()
         self.update_video()
 
-    # ----- Camera connection monitor -----
+    # ----- Camera connection -----
+    def _try_connect_camera(self):
+        """Open the camera if one is connected; otherwise retry later. Runs on the UI
+        thread (the Windows SDK's video graph must be created on a thread with a
+        message loop). The app keeps running without a camera and connects when one
+        appears, so it can start unattended (e.g. on a Raspberry Pi without a display)."""
+        if not self.running or self.camera is not None:
+            return
+        try:
+            cam = open_camera(got_a_frame)
+        except Exception as e:
+            print(f"Camera backend error: {e}")
+            cam = None
+        if cam is None:
+            self.root.after(CAMERA_CONNECT_RETRY_MS, self._try_connect_camera)
+            return
+        cam.start()
+        self.camera = cam
+        self._last_ping_ok = time.time()
+        self._cam_info_dirty = True
+        print(f"Camera connected: {cam.info}")
+        self.change_temp_range()  # apply the selected range to the (new) camera
+
     def _start_camera_monitor(self):
         """Ping the camera from a background thread so a hung or unplugged camera
         never freezes the UI. The UI reads only the timestamp of the last good ping."""
-        self._last_ping_ok = time.time()
-
-        def ping():
-            global lep
-            if not CAMERA_LOCK.acquire(timeout=1):
-                return False
-            try:
-                lep.sys.GetCameraUpTime()
-                return True
-            except Exception:
-                # Handle may be stale after an unplug/replug: try to reopen the camera.
-                try:
-                    dev = next((d for d in CCI.GetDevices() if d.Name.startswith("PureThermal")), None)
-                    if dev is None:
-                        return False
-                    cam = dev.Open()
-                    cam.sys.GetCameraUpTime()
-                    lep = cam
-                    return True
-                except Exception:
-                    return False
-            finally:
-                CAMERA_LOCK.release()
-
         def run():
-            CoInitialize()  # COM is per-thread
+            camera_thread_init()  # COM is per-thread on Windows
             while self.running:
-                if ping():
+                cam = self.camera
+                if cam is not None and cam.ping():
                     self._last_ping_ok = time.time()
                 time.sleep(CAMERA_POLL_S)
 
@@ -244,8 +180,18 @@ class ThermalVideoApp:
     def _refresh_camera_led(self):
         if not self.running:
             return
+        cam = self.camera
+        if cam is not None and cam.needs_restart:
+            # Camera was replugged and reopened: restart its video and re-apply the range.
+            try:
+                cam.restart_stream()
+                self.change_temp_range()
+            except Exception as e:
+                print(f"Could not restart video: {e}")
         now = time.time()
-        if now - self._last_ping_ok > CAMERA_TIMEOUT_S:
+        if cam is None:
+            state, text = "off", "Not connected · waiting for camera"
+        elif now - self._last_ping_ok > CAMERA_TIMEOUT_S:
             state, text = "off", "Not connected"
         elif now - last_frame_time > VIDEO_TIMEOUT_S:
             state, text = "warn", "Connected · no video"
@@ -254,6 +200,16 @@ class ThermalVideoApp:
         self.led.itemconfigure(self.led_dot, fill=LED_COLORS[state])
         self.cam_status_var.set(text)
         self.camera_state = state
+
+        if incoming_frames and self.sensor_res is None:
+            h, w, _ = incoming_frames[-1]
+            self.sensor_res = (w, h)
+            self._cam_info_dirty = True
+        if self._cam_info_dirty and cam is not None:
+            model, details = describe_camera(cam.info, self.sensor_res)
+            self.cam_model_var.set(model)
+            self.cam_details_var.set(f"·  {details}")
+            self._cam_info_dirty = False
         self.root.after(500, self._refresh_camera_led)
 
     # ----- Look & layout -----
@@ -328,9 +284,10 @@ class ThermalVideoApp:
         self.led_dot = self.led.create_oval(1, 1, 11, 11, fill=LED_COLORS["warn"], outline="")
         self.cam_status_var = tk.StringVar(value="Checking camera…")
         ttk.Label(cam_row, textvariable=self.cam_status_var, style="CamStatus.TLabel").grid(row=0, column=1)
-        self.cam_model, cam_details = describe_camera(camera_info, self.sensor_res)
-        ttk.Label(cam_row, text=f"{self.cam_model}", style="CamModel.TLabel").grid(row=0, column=2, padx=(10, 0))
-        ttk.Label(cam_row, text=f"·  {cam_details}", style="Subtitle.TLabel").grid(row=0, column=3, padx=(8, 0))
+        self.cam_model_var = tk.StringVar(value="")    # filled in when a camera connects
+        self.cam_details_var = tk.StringVar(value="")
+        ttk.Label(cam_row, textvariable=self.cam_model_var, style="CamModel.TLabel").grid(row=0, column=2, padx=(10, 0))
+        ttk.Label(cam_row, textvariable=self.cam_details_var, style="Subtitle.TLabel").grid(row=0, column=3, padx=(8, 0))
         self.status_pill = tk.Label(header, text="", font=(UI_FONT, 9, "bold"), padx=12, pady=4)
         self.status_pill.grid(row=0, column=2, rowspan=2, sticky="e")
 
@@ -621,19 +578,17 @@ class ThermalVideoApp:
 
     def change_temp_range(self, event=None):
         selected = self.temp_range_var.get()
-        if selected in TEMP_RANGES:
-            gain_name = TEMP_RANGES[selected]
-            if not CAMERA_LOCK.acquire(timeout=2):
-                print("Failed to set temperature range: camera busy or not responding")
-                return
-            try:
-                lep.sys.SetGainMode(getattr(CCI.Sys.GainMode, gain_name))
-                actual = lep.sys.GetGainMode()
-                print(f"Temperature range set to: {selected} (gain mode {actual})")
-            except Exception as e:
-                print(f"Failed to set temperature range: {e}")
-            finally:
-                CAMERA_LOCK.release()
+        if selected not in TEMP_RANGES:
+            return
+        self.desired_gain = TEMP_RANGES[selected]  # re-applied whenever a camera (re)connects
+        if self.camera is None:
+            print(f"Temperature range '{selected}' will be applied when the camera connects")
+            return
+        try:
+            actual = self.camera.set_gain_mode(self.desired_gain)
+            print(f"Temperature range set to: {selected} (gain mode {actual})")
+        except Exception as e:
+            print(f"Failed to set temperature range: {e}")
 
     # ----- Horizontal ROI helpers -----
     def _horizontal_rois_from_vline(self):
@@ -866,10 +821,11 @@ class ThermalVideoApp:
 
     def quit_app(self):
         self.running = False
-        try:
-            capture.StopGraph()
-        except Exception as e:
-            print("Error stopping capture:", e)
+        if self.camera is not None:
+            try:
+                self.camera.stop()
+            except Exception as e:
+                print("Error stopping capture:", e)
         if self.after_id is not None:
             try:
                 self.root.after_cancel(self.after_id)
